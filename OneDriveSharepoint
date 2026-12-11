@@ -1,416 +1,317 @@
+#requires -Version 7.0
+<#
+.SYNOPSIS
+  Read-only SharePoint Online and OneDrive inventory for tenant-to-tenant assessment.
+.DESCRIPTION
+  Uses Microsoft Graph PowerShell and SharePoint Online Management Shell only.
+  No PnP module, custom app registration, Exchange inventory, or tenant changes.
+  Run once per tenant. CSVs and an execution log are written under C:\M365Inventory\<TenantLabel>.
+.NOTES
+  Graph delegated scopes are requested at sign-in. Admin consent may be required.
+  SharePoint Online Management Shell authentication uses the system browser.
+  Full item-level permissions enumeration can be very large; this script inventories
+  site admins/users and reports items carrying sharing metadata where Graph exposes it.
+#>
 
-# ==========================================================
-# ONEDRIVE AND SHAREPOINT - TENANT MIGRATION INVENTORY
-# ==========================================================
+[CmdletBinding()]
+param(
+    [ValidateNotNullOrEmpty()]
+    [string]$TenantLabel = 'Source',
+    [ValidateNotNullOrEmpty()]
+    [string]$SPOAdminUrl = 'https://208holdings-admin.sharepoint.com',
+    [string]$OutputRoot = 'C:\M365Inventory',
+    [switch]$SkipOneDriveItemScan
+)
 
-$TenantLabel = "Source"
-
-# CHANGE THESE VALUES
-$TenantName = "yourtenant"
-$AdminUPN = "admin@yourdomain.com"
-$SPOAdminUrl = "https://yourtenant-admin.sharepoint.com"
-$PnPClientId = "YOUR-ENTRA-APP-CLIENT-ID"
-
-$OutputPath = "C:\M365Inventory\$TenantLabel"
-
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$OutputPath = Join-Path $OutputRoot $TenantLabel
+$LogPath = Join-Path $OutputPath 'Inventory-Run.log'
 New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null
 
-$ErrorActionPreference = "Continue"
-
-function Export-Data {
-    param($Data, $Name)
-
-    if (@($Data).Count -gt 0) {
-        $Data | Export-Csv "$OutputPath\$Name.csv" `
-            -NoTypeInformation -Encoding UTF8
-        Write-Host "Exported: $Name" -ForegroundColor Green
+function Write-Log {
+    param([string]$Message, [ValidateSet('INFO','WARN','ERROR')][string]$Level = 'INFO')
+    $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [$Level] $Message"
+    Add-Content -Path $LogPath -Value $line
+    switch ($Level) {
+        'ERROR' { Write-Host $line -ForegroundColor Red }
+        'WARN'  { Write-Host $line -ForegroundColor Yellow }
+        default { Write-Host $line -ForegroundColor Cyan }
     }
 }
 
-# ==========================================================
-# 1. CONNECT TO MICROSOFT GRAPH
-# ==========================================================
-
-Import-Module Microsoft.Graph
-
-Connect-MgGraph -Scopes @(
-    "User.Read.All",
-    "Files.Read.All",
-    "Sites.Read.All",
-    "Group.Read.All",
-    "DeviceManagementConfiguration.Read.All"
-)
-
-# ==========================================================
-# 2. CONNECT TO SHAREPOINT ONLINE
-# ==========================================================
-
-Import-Module Microsoft.Online.SharePoint.PowerShell
-
-Connect-SPOService -Url $SPOAdminUrl
-
-# ==========================================================
-# 3. CONNECT TO PNP POWERHELL
-# ==========================================================
-
-Import-Module PnP.PowerShell
-
-Connect-PnPOnline -Url $SPOAdminUrl `
-    -Interactive -ClientId $PnPClientId
-
-# ==========================================================
-# 4. ONEDRIVE ACCOUNTS AND URLS
-# ==========================================================
-
-$OneDriveSites = @(
-    Get-SPOSite -IncludePersonalSite $true -Limit All |
-    Where-Object { $_.Url -like "*/personal/*" }
-)
-
-Export-Data ($OneDriveSites | Select-Object `
-    Owner,Url,StorageUsageCurrent,StorageQuota,
-    SharingCapability,LockState,Status) `
-    "OneDrive-Accounts"
-
-# ==========================================================
-# 5. ONEDRIVE STORAGE AND FILE COUNTS
-# ==========================================================
-
-$OneDriveUsage = foreach ($site in $OneDriveSites) {
-
-    try {
-        $connection = Connect-PnPOnline -Url $site.Url `
-            -Interactive -ClientId $PnPClientId -ReturnConnection
-
-        $lists = Get-PnPList -Connection $connection
-
-        $files = 0
-        $folders = 0
-        $items = 0
-
-        foreach ($list in $lists) {
-
-            if ($list.BaseTemplate -eq 101) {
-                $listItems = Get-PnPListItem -List $list `
-                    -PageSize 2000 -Connection $connection `
-                    -ErrorAction SilentlyContinue
-
-                foreach ($item in $listItems) {
-                    $items++
-
-                    if ($item.FileSystemObjectType -eq "File") {
-                        $files++
-                    }
-                    elseif ($item.FileSystemObjectType -eq "Folder") {
-                        $folders++
-                    }
-                }
-            }
-        }
-
-        [PSCustomObject]@{
-            Owner = $site.Owner
-            URL = $site.Url
-            StorageMB = $site.StorageUsageCurrent
-            FileCount = $files
-            FolderCount = $folders
-            TotalItems = $items
-        }
+function Export-CsvSafe {
+    param([string]$Name, [object[]]$Data)
+    $file = Join-Path $OutputPath ($Name + '.csv')
+    if ($null -eq $Data -or @($Data).Count -eq 0) {
+        'No records returned' | Set-Content -Path $file -Encoding utf8
+        Write-Log "$Name : no records returned."
+        return
     }
-    catch {
-        Write-Warning "OneDrive scan failed: $($site.Url)"
-    }
+    $Data | Export-Csv -Path $file -NoTypeInformation -Encoding utf8
+    Write-Log "$Name : exported $(@($Data).Count) row(s)."
 }
 
-Export-Data @($OneDriveUsage) "OneDrive-Storage-FileCounts"
-
-# ==========================================================
-# 6. ONEDRIVE SHARING PERMISSIONS
-# ==========================================================
-
-$OneDriveSharing = foreach ($site in $OneDriveSites) {
-
-    try {
-        $connection = Connect-PnPOnline -Url $site.Url `
-            -Interactive -ClientId $PnPClientId -ReturnConnection
-
-        $lists = Get-PnPList -Connection $connection
-
-        foreach ($list in $lists) {
-
-            if ($list.BaseTemplate -eq 101) {
-
-                $listItems = Get-PnPListItem -List $list `
-                    -PageSize 2000 -Connection $connection
-
-                foreach ($item in $listItems) {
-
-                    try {
-                        Get-PnPProperty -ClientObject $item `
-                            -Property HasUniqueRoleAssignments `
-                            -Connection $connection | Out-Null
-
-                        if ($item.HasUniqueRoleAssignments) {
-
-                            Get-PnPProperty -ClientObject $item `
-                                -Property RoleAssignments `
-                                -Connection $connection | Out-Null
-
-                            foreach ($role in $item.RoleAssignments) {
-
-                                Get-PnPProperty -ClientObject $role `
-                                    -Property Member,RoleDefinitionBindings `
-                                    -Connection $connection | Out-Null
-
-                                [PSCustomObject]@{
-                                    OneDriveURL = $site.Url
-                                    Library = $list.Title
-                                    Item = $item["FileLeafRef"]
-                                    Principal = $role.Member.Title
-                                    Login = $role.Member.LoginName
-                                    Permissions = (
-                                        $role.RoleDefinitionBindings |
-                                        ForEach-Object { $_.Name }
-                                    ) -join "; "
-                                }
-                            }
-                        }
-                    }
-                    catch {
-                        Write-Warning "Unable to read item permissions"
-                    }
-                }
-            }
-        }
+function Invoke-GraphGetAll {
+    param([Parameter(Mandatory)][string]$Uri)
+    $all = [System.Collections.Generic.List[object]]::new()
+    $next = $Uri
+    while ($next) {
+        $response = Invoke-MgGraphRequest -Method GET -Uri $next -OutputType PSObject
+        if ($response.value) { foreach ($item in $response.value) { $all.Add($item) } }
+        $next = $response.'@odata.nextLink'
     }
-    catch {
-        Write-Warning "Sharing scan failed: $($site.Url)"
-    }
+    return $all.ToArray()
 }
 
-Export-Data @($OneDriveSharing) "OneDrive-Sharing-Permissions"
+function Get-GraphPagedCount {
+    param([Parameter(Mandatory)][string]$Uri)
+    $count = 0
+    $next = $Uri
+    while ($next) {
+        $response = Invoke-MgGraphRequest -Method GET -Uri $next -OutputType PSObject
+        $count += @($response.value).Count
+        $next = $response.'@odata.nextLink'
+    }
+    return $count
+}
 
-# ==========================================================
-# 7. SHAREPOINT SITE INVENTORY AND STORAGE
-# ==========================================================
+Write-Log "Starting SharePoint/OneDrive inventory for $TenantLabel."
+Write-Log "Output folder: $OutputPath"
 
-$SharePointSites = @(
-    Get-SPOSite -Limit All |
-    Where-Object { $_.Url -notlike "*/personal/*" }
+# --- Modules ---
+try {
+    Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
+    Import-Module Microsoft.Graph.Users -ErrorAction SilentlyContinue
+    Import-Module Microsoft.Graph.Identity.DirectoryManagement -ErrorAction SilentlyContinue
+    Import-Module Microsoft.Online.SharePoint.PowerShell -UseWindowsPowerShell -ErrorAction Stop
+} catch {
+    Write-Log "Module import failed: $($_.Exception.Message)" 'ERROR'
+    throw
+}
+
+# --- Graph connection ---
+$scopes = @(
+    'User.Read.All',
+    'Files.Read.All',
+    'Sites.Read.All',
+    'Group.Read.All',
+    'DeviceManagementConfiguration.Read.All'
 )
+try {
+    $ctx = Get-MgContext
+    if (-not $ctx -or -not $ctx.Account) {
+        Write-Log 'Connecting to Microsoft Graph using device-code authentication.'
+        Connect-MgGraph -Scopes $scopes -UseDeviceAuthentication -NoWelcome
+    } else {
+        Write-Log "Reusing existing Graph session for $($ctx.Account)."
+    }
+    $ctx = Get-MgContext
+    Write-Log "Graph account: $($ctx.Account); tenant: $($ctx.TenantId)."
+} catch {
+    Write-Log "Graph connection failed: $($_.Exception.Message)" 'ERROR'
+    throw
+}
 
-Export-Data ($SharePointSites | Select-Object `
-    Title,Url,Owner,Template,StorageUsageCurrent,
-    StorageQuota,SharingCapability,GroupId,
-    GroupIdDefined,HubSiteId,Status) `
-    "SharePoint-Sites"
+# --- SharePoint Online connection ---
+try {
+    Write-Log "Connecting to SharePoint admin endpoint $SPOAdminUrl."
+    Connect-SPOService -Url $SPOAdminUrl -UseSystemBrowser $true
+    $tenantSettings = Get-SPOTenant
+    Write-Log 'SharePoint Online connection verified.'
+} catch {
+    Write-Log "SharePoint connection failed: $($_.Exception.Message)" 'ERROR'
+    throw
+}
 
-# ==========================================================
-# 8. SITE OWNERS AND ADMINISTRATORS
-# ==========================================================
+# 1. Tenant settings
+try {
+    $tenantRow = [pscustomobject]@{
+        TenantLabel = $TenantLabel
+        SPOAdminUrl = $SPOAdminUrl
+        StorageQuota = $tenantSettings.StorageQuota
+        StorageQuotaAllocated = $tenantSettings.StorageQuotaAllocated
+        SharingCapability = $tenantSettings.SharingCapability
+        OneDriveStorageQuota = $tenantSettings.OneDriveStorageQuota
+        DefaultSharingLinkType = $tenantSettings.DefaultSharingLinkType
+        SharingDomainRestrictionMode = $tenantSettings.SharingDomainRestrictionMode
+        SharingAllowedDomainList = ($tenantSettings.SharingAllowedDomainList -join ';')
+        SharingBlockedDomainList = ($tenantSettings.SharingBlockedDomainList -join ';')
+    }
+    Export-CsvSafe 'Tenant-Sharing-Storage-Settings' @($tenantRow)
+} catch { Write-Log "Tenant settings failed: $($_.Exception.Message)" 'ERROR' }
 
-$SiteOwners = foreach ($site in $SharePointSites) {
+# 2. SharePoint sites and OneDrive personal sites
+try {
+    Write-Log 'Retrieving SharePoint sites and OneDrive personal sites. This can take time.'
+    $allSites = @(Get-SPOSite -IncludePersonalSite $true -Limit All)
+    $oneDriveSites = @($allSites | Where-Object { $_.Template -like 'SPSPERS*' -or $_.Url -match '/personal/' })
+    $sharePointSites = @($allSites | Where-Object { $_.Url -notmatch '/personal/' })
 
+    $siteRows = foreach ($s in $sharePointSites) {
+        [pscustomobject]@{
+            Title = $s.Title; Url = $s.Url; Owner = $s.Owner; Template = $s.Template
+            StorageUsageCurrentMB = $s.StorageUsageCurrent; StorageQuotaMB = $s.StorageQuota
+            SharingCapability = $s.SharingCapability; LockState = $s.LockState
+            Status = $s.Status; GroupId = $s.GroupId; GroupIdDefined = $s.GroupIdDefined
+            HubSiteId = $s.HubSiteId; LastContentModifiedDate = $s.LastContentModifiedDate
+        }
+    }
+    Export-CsvSafe 'SharePoint-Sites' @($siteRows)
+
+    $odRows = foreach ($s in $oneDriveSites) {
+        [pscustomobject]@{
+            Owner = $s.Owner; Url = $s.Url; Template = $s.Template
+            StorageUsageCurrentMB = $s.StorageUsageCurrent; StorageQuotaMB = $s.StorageQuota
+            SharingCapability = $s.SharingCapability; LockState = $s.LockState
+            Status = $s.Status; LastContentModifiedDate = $s.LastContentModifiedDate
+        }
+    }
+    Export-CsvSafe 'OneDrive-Accounts' @($odRows)
+} catch {
+    Write-Log "Site enumeration failed: $($_.Exception.Message)" 'ERROR'
+    throw
+}
+
+# 3. Site collection admins / site users
+$siteUserRows = [System.Collections.Generic.List[object]]::new()
+$siteUserErrors = [System.Collections.Generic.List[object]]::new()
+foreach ($site in ($sharePointSites + $oneDriveSites)) {
     try {
         $users = Get-SPOUser -Site $site.Url -Limit All
-
-        foreach ($user in $users) {
-            if ($user.IsSiteAdmin -or $user.IsSiteOwner) {
-
-                [PSCustomObject]@{
-                    Site = $site.Url
-                    Title = $user.DisplayName
-                    Login = $user.LoginName
-                    IsSiteAdmin = $user.IsSiteAdmin
-                    IsSiteOwner = $user.IsSiteOwner
-                }
+        foreach ($u in $users) {
+            if ($u.IsSiteAdmin -or $u.IsSiteOwner) {
+                $siteUserRows.Add([pscustomobject]@{
+                    SiteUrl = $site.Url; SiteTitle = $site.Title; DisplayName = $u.DisplayName
+                    LoginName = $u.LoginName; IsSiteAdmin = $u.IsSiteAdmin; IsSiteOwner = $u.IsSiteOwner
+                    UserType = $u.UserType
+                })
             }
         }
-    }
-    catch {
-        Write-Warning "Could not retrieve site owners: $($site.Url)"
+    } catch {
+        $siteUserErrors.Add([pscustomobject]@{ SiteUrl = $site.Url; Error = $_.Exception.Message })
     }
 }
+Export-CsvSafe 'Site-Owners-Administrators' $siteUserRows.ToArray()
+Export-CsvSafe 'Site-User-Enumeration-Errors' $siteUserErrors.ToArray()
 
-Export-Data @($SiteOwners) "Site-Owners-Administrators"
+# 4. Per-site sharing settings
+$sharingRows = foreach ($s in ($sharePointSites + $oneDriveSites)) {
+    [pscustomobject]@{
+        Title = $s.Title; Url = $s.Url; Owner = $s.Owner
+        SharingCapability = $s.SharingCapability
+        DefaultSharingLinkType = $s.DefaultSharingLinkType
+        DefaultLinkPermission = $s.DefaultLinkPermission
+        SharingDomainRestrictionMode = $s.SharingDomainRestrictionMode
+        SharingAllowedDomainList = ($s.SharingAllowedDomainList -join ';')
+        SharingBlockedDomainList = ($s.SharingBlockedDomainList -join ';')
+    }
+}
+Export-CsvSafe 'External-Sharing-Settings' @($sharingRows)
 
-# ==========================================================
-# 9. SHAREPOINT SITE AND LIBRARY PERMISSIONS
-# ==========================================================
+# 5. Teams-connected sites (Microsoft 365 group-connected sites)
+$teamsRows = @($sharePointSites | Where-Object { $_.GroupIdDefined -and $_.GroupId -and $_.GroupId -ne [Guid]::Empty } | ForEach-Object {
+    [pscustomobject]@{ Title = $_.Title; Url = $_.Url; GroupId = $_.GroupId; Owner = $_.Owner; StorageUsageCurrentMB = $_.StorageUsageCurrent }
+})
+Export-CsvSafe 'Group-Connected-SharePoint-Sites' $teamsRows
 
-$SitePermissions = foreach ($site in $SharePointSites) {
-
-    try {
-        $connection = Connect-PnPOnline -Url $site.Url `
-            -Interactive -ClientId $PnPClientId -ReturnConnection
-
-        $web = Get-PnPWeb -Includes RoleAssignments `
-            -Connection $connection
-
-        foreach ($role in $web.RoleAssignments) {
-
-            Get-PnPProperty -ClientObject $role `
-                -Property Member,RoleDefinitionBindings `
-                -Connection $connection | Out-Null
-
-            [PSCustomObject]@{
-                Site = $site.Url
-                Object = "Site"
-                Principal = $role.Member.Title
-                Login = $role.Member.LoginName
-                Permissions = (
-                    $role.RoleDefinitionBindings |
-                    ForEach-Object { $_.Name }
-                ) -join "; "
+# 6. Hub sites and associations
+try {
+    $hubSites = @(Get-SPOHubSite)
+    Export-CsvSafe 'Hub-Sites' @($hubSites)
+    $hubChildren = [System.Collections.Generic.List[object]]::new()
+    foreach ($hub in $hubSites) {
+        try {
+            $children = Get-SPOHubSiteChild -Identity $hub.SiteUrl
+            foreach ($child in $children) {
+                $hubChildren.Add([pscustomobject]@{ HubSiteUrl = $hub.SiteUrl; SiteUrl = $child.Url; Title = $child.Title })
             }
-        }
+        } catch { Write-Log "Hub association failed for $($hub.SiteUrl): $($_.Exception.Message)" 'WARN' }
+    }
+    Export-CsvSafe 'Hub-Associated-Sites' $hubChildren.ToArray()
+} catch { Write-Log "Hub-site inventory failed: $($_.Exception.Message)" 'WARN' }
 
-        $lists = Get-PnPList -Includes RoleAssignments `
-            -Connection $connection
+# 7. Graph user inventory (used to map OneDrive owners to users)
+try {
+    $users = Invoke-GraphGetAll -Uri 'https://graph.microsoft.com/v1.0/users?$select=id,displayName,userPrincipalName,mail,accountEnabled,userType&$top=999'
+    Export-CsvSafe 'Entra-Users-for-OneDrive-Mapping' @($users | ForEach-Object {
+        [pscustomobject]@{ Id = $_.id; DisplayName = $_.displayName; UserPrincipalName = $_.userPrincipalName; Mail = $_.mail; AccountEnabled = $_.accountEnabled; UserType = $_.userType }
+    })
+} catch { Write-Log "Graph user inventory failed: $($_.Exception.Message)" 'ERROR'; $users = @() }
 
-        foreach ($list in $lists) {
-
-            Get-PnPProperty -ClientObject $list `
-                -Property HasUniqueRoleAssignments,RoleAssignments `
-                -Connection $connection | Out-Null
-
-            if ($list.HasUniqueRoleAssignments) {
-
-                foreach ($role in $list.RoleAssignments) {
-
-                    Get-PnPProperty -ClientObject $role `
-                        -Property Member,RoleDefinitionBindings `
-                        -Connection $connection | Out-Null
-
-                    [PSCustomObject]@{
-                        Site = $site.Url
-                        Object = $list.Title
-                        Principal = $role.Member.Title
-                        Login = $role.Member.LoginName
-                        Permissions = (
-                            $role.RoleDefinitionBindings |
-                            ForEach-Object { $_.Name }
-                        ) -join "; "
+# 8. OneDrive drive metadata and optional file/folder counts using Graph delta
+$driveRows = [System.Collections.Generic.List[object]]::new()
+$driveErrors = [System.Collections.Generic.List[object]]::new()
+$sharedItemRows = [System.Collections.Generic.List[object]]::new()
+if (-not $SkipOneDriveItemScan) {
+    foreach ($u in $users) {
+        if (-not $u.id -or $u.userType -eq 'Guest') { continue }
+        try {
+            $drive = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/users/$($u.id)/drive?`$select=id,driveType,webUrl,quota,owner" -OutputType PSObject
+            $fileCount = 0; $folderCount = 0; $itemCount = 0; $sharedCount = 0
+            $deltaUri = "https://graph.microsoft.com/v1.0/drives/$($drive.id)/root/delta?`$select=id,name,webUrl,size,file,folder,shared,parentReference,createdBy,lastModifiedBy,createdDateTime,lastModifiedDateTime&`$top=200"
+            $next = $deltaUri
+            while ($next) {
+                $page = Invoke-MgGraphRequest -Method GET -Uri $next -OutputType PSObject
+                foreach ($item in $page.value) {
+                    if ($item.deleted) { continue }
+                    $itemCount++
+                    if ($item.file) { $fileCount++ }
+                    if ($item.folder) { $folderCount++ }
+                    if ($item.shared) {
+                        $sharedCount++
+                        $sharedItemRows.Add([pscustomobject]@{
+                            UserPrincipalName = $u.userPrincipalName; DriveUrl = $drive.webUrl
+                            ItemName = $item.name; ItemId = $item.id; ItemWebUrl = $item.webUrl
+                            ItemType = if ($item.file) { 'File' } elseif ($item.folder) { 'Folder' } else { 'Other' }
+                            SizeBytes = $item.size; SharedScope = $item.shared.scope
+                            SharedOwner = $item.shared.owner.user.displayName
+                            LastModifiedDateTime = $item.lastModifiedDateTime
+                        })
                     }
                 }
+                $next = $page.'@odata.nextLink'
             }
+            $driveRows.Add([pscustomobject]@{
+                DisplayName = $u.displayName; UserPrincipalName = $u.userPrincipalName
+                AccountEnabled = $u.accountEnabled; DriveId = $drive.id; DriveType = $drive.driveType
+                OneDriveUrl = $drive.webUrl; QuotaTotalBytes = $drive.quota.total
+                QuotaUsedBytes = $drive.quota.used; QuotaRemainingBytes = $drive.quota.remaining
+                FileCount = $fileCount; FolderCount = $folderCount; TotalItemCount = $itemCount
+                ItemsWithSharingFacet = $sharedCount
+            })
+        } catch {
+            $driveErrors.Add([pscustomobject]@{ UserPrincipalName = $u.userPrincipalName; Error = $_.Exception.Message })
         }
     }
-    catch {
-        Write-Warning "Permission scan failed: $($site.Url)"
-    }
+} else {
+    Write-Log 'OneDrive item scan skipped by parameter.' 'WARN'
 }
+Export-CsvSafe 'OneDrive-Drive-Storage-FileCounts' $driveRows.ToArray()
+Export-CsvSafe 'OneDrive-Items-With-Sharing-Facet' $sharedItemRows.ToArray()
+Export-CsvSafe 'OneDrive-Drive-Scan-Errors' $driveErrors.ToArray()
 
-Export-Data @($SitePermissions) "Site-Library-Permissions"
-
-# ==========================================================
-# 10. EXTERNAL SHARING SETTINGS
-# ==========================================================
-
-Export-Data ($SharePointSites | Select-Object `
-    Url,SharingCapability,DefaultSharingLinkType,
-    DefaultLinkPermission,SharingDomainRestrictionMode,
-    SharingAllowedDomainList,SharingBlockedDomainList) `
-    "External-Sharing-Settings"
-
-# Tenant-level sharing configuration
-$TenantSettings = Get-PnPTenant
-
-Export-Data @([PSCustomObject]@{
-    StorageQuota = $TenantSettings.StorageQuota
-    StorageQuotaAllocated = $TenantSettings.StorageQuotaAllocated
-    SharingCapability = $TenantSettings.SharingCapability
-}) "Tenant-Sharing-Storage-Settings"
-
-# ==========================================================
-# 11. TEAMS-CONNECTED SHAREPOINT SITES
-# ==========================================================
-
-$TeamsSites = $SharePointSites | Where-Object {
-    $_.GroupIdDefined -eq $true -and
-    $_.GroupId -ne [Guid]::Empty
-}
-
-Export-Data ($TeamsSites | Select-Object `
-    Title,Url,GroupId,Owner,StorageUsageCurrent) `
-    "Teams-Connected-Sites"
-
-# ==========================================================
-# 12. HUB SITES AND ASSOCIATED SITES
-# ==========================================================
-
-$HubSites = @(Get-PnPHubSite)
-
-Export-Data $HubSites "Hub-Sites"
-
-$HubAssociations = foreach ($hub in $HubSites) {
-
-    try {
-        Get-PnPHubSiteChild -Identity $hub.SiteUrl |
-        Select-Object @{
-            Name = "HubSite"
-            Expression = {$hub.SiteUrl}
-        },Url,Title
-    }
-    catch {
-        Write-Warning "Hub association scan failed: $($hub.SiteUrl)"
-    }
-}
-
-Export-Data @($HubAssociations) "Hub-Associated-Sites"
-
-# ==========================================================
-# 13. INTUNE KNOWN FOLDER MOVE POLICY DEFINITIONS
-# ==========================================================
-
-$KFMPolicies = @()
-
+# 9. Intune configuration policy definitions (KFM discovery aid, not proof of KFM deployment)
 try {
-    $KFMPolicies += Invoke-MgGraphRequest `
-        -Method GET `
-        -Uri "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies?`$top=100"
-    
-    # Follow pagination
-    $uri = $KFMPolicies.'@odata.nextLink'
-
-    while ($uri) {
-        $page = Invoke-MgGraphRequest -Method GET -Uri $uri
-        $KFMPolicies += $page
-        $uri = $page.'@odata.nextLink'
-    }
-
-    $KFMResults = foreach ($policy in $KFMPolicies.value) {
-
-        $json = $policy | ConvertTo-Json -Depth 30
-
-        if ($json -match "OneDrive|Known Folder|KFM") {
-            [PSCustomObject]@{
-                PolicyName = $policy.name
-                Platform = $policy.platforms
-                Technologies = $policy.technologies
-                PolicyId = $policy.id
-                Configuration = $json
-            }
+    $policies = Invoke-GraphGetAll -Uri 'https://graph.microsoft.com/beta/deviceManagement/configurationPolicies?$top=100'
+    $kfmRows = foreach ($p in $policies) {
+        $json = $p | ConvertTo-Json -Depth 30 -Compress
+        if ($json -match '(?i)OneDrive|Known Folder|KFM|Desktop|Documents|Pictures') {
+            [pscustomobject]@{ PolicyName = $p.name; PolicyId = $p.id; Platforms = ($p.platforms -join ';'); Technologies = ($p.technologies -join ';'); Description = $p.description; RawPolicyJson = $json }
         }
     }
+    Export-CsvSafe 'Intune-KFM-Candidate-Policies' @($kfmRows)
+} catch { Write-Log "Intune policy retrieval unavailable: $($_.Exception.Message)" 'WARN' }
 
-    Export-Data @($KFMResults) "Known-Folder-Move-Policies"
-}
-catch {
-    Write-Warning "Could not retrieve Intune KFM policies: $_"
-}
-
-# ==========================================================
-# 14. COMPLETION
-# ==========================================================
-
-Write-Host ""
-Write-Host "==========================================" -ForegroundColor Green
-Write-Host "ONEDRIVE AND SHAREPOINT INVENTORY DONE" -ForegroundColor Green
-Write-Host "Tenant: $TenantLabel"
-Write-Host "Output: $OutputPath"
-Write-Host "==========================================" -ForegroundColor Green
-
-Get-ChildItem $OutputPath -Filter "*.csv" |
-Select-Object Name,Length |
-Format-Table -AutoSize
+# 10. Summary
+$summary = @(
+    [pscustomobject]@{ Category='SharePoint sites'; Count=@($sharePointSites).Count },
+    [pscustomobject]@{ Category='OneDrive personal sites'; Count=@($oneDriveSites).Count },
+    [pscustomobject]@{ Category='Entra users queried'; Count=@($users).Count },
+    [pscustomobject]@{ Category='OneDrive drives scanned'; Count=$driveRows.Count },
+    [pscustomobject]@{ Category='OneDrive drive scan errors'; Count=$driveErrors.Count },
+    [pscustomobject]@{ Category='Items with sharing facet'; Count=$sharedItemRows.Count }
+)
+Export-CsvSafe 'Inventory-Summary' $summary
+Write-Log "Inventory completed for $TenantLabel. Review CSVs and Inventory-Run.log in $OutputPath."
+Write-Host "`nInventory completed. Output: $OutputPath" -ForegroundColor Green
