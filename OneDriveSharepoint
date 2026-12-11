@@ -1,0 +1,416 @@
+
+# ==========================================================
+# ONEDRIVE AND SHAREPOINT - TENANT MIGRATION INVENTORY
+# ==========================================================
+
+$TenantLabel = "Source"
+
+# CHANGE THESE VALUES
+$TenantName = "yourtenant"
+$AdminUPN = "admin@yourdomain.com"
+$SPOAdminUrl = "https://yourtenant-admin.sharepoint.com"
+$PnPClientId = "YOUR-ENTRA-APP-CLIENT-ID"
+
+$OutputPath = "C:\M365Inventory\$TenantLabel"
+
+New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null
+
+$ErrorActionPreference = "Continue"
+
+function Export-Data {
+    param($Data, $Name)
+
+    if (@($Data).Count -gt 0) {
+        $Data | Export-Csv "$OutputPath\$Name.csv" `
+            -NoTypeInformation -Encoding UTF8
+        Write-Host "Exported: $Name" -ForegroundColor Green
+    }
+}
+
+# ==========================================================
+# 1. CONNECT TO MICROSOFT GRAPH
+# ==========================================================
+
+Import-Module Microsoft.Graph
+
+Connect-MgGraph -Scopes @(
+    "User.Read.All",
+    "Files.Read.All",
+    "Sites.Read.All",
+    "Group.Read.All",
+    "DeviceManagementConfiguration.Read.All"
+)
+
+# ==========================================================
+# 2. CONNECT TO SHAREPOINT ONLINE
+# ==========================================================
+
+Import-Module Microsoft.Online.SharePoint.PowerShell
+
+Connect-SPOService -Url $SPOAdminUrl
+
+# ==========================================================
+# 3. CONNECT TO PNP POWERHELL
+# ==========================================================
+
+Import-Module PnP.PowerShell
+
+Connect-PnPOnline -Url $SPOAdminUrl `
+    -Interactive -ClientId $PnPClientId
+
+# ==========================================================
+# 4. ONEDRIVE ACCOUNTS AND URLS
+# ==========================================================
+
+$OneDriveSites = @(
+    Get-SPOSite -IncludePersonalSite $true -Limit All |
+    Where-Object { $_.Url -like "*/personal/*" }
+)
+
+Export-Data ($OneDriveSites | Select-Object `
+    Owner,Url,StorageUsageCurrent,StorageQuota,
+    SharingCapability,LockState,Status) `
+    "OneDrive-Accounts"
+
+# ==========================================================
+# 5. ONEDRIVE STORAGE AND FILE COUNTS
+# ==========================================================
+
+$OneDriveUsage = foreach ($site in $OneDriveSites) {
+
+    try {
+        $connection = Connect-PnPOnline -Url $site.Url `
+            -Interactive -ClientId $PnPClientId -ReturnConnection
+
+        $lists = Get-PnPList -Connection $connection
+
+        $files = 0
+        $folders = 0
+        $items = 0
+
+        foreach ($list in $lists) {
+
+            if ($list.BaseTemplate -eq 101) {
+                $listItems = Get-PnPListItem -List $list `
+                    -PageSize 2000 -Connection $connection `
+                    -ErrorAction SilentlyContinue
+
+                foreach ($item in $listItems) {
+                    $items++
+
+                    if ($item.FileSystemObjectType -eq "File") {
+                        $files++
+                    }
+                    elseif ($item.FileSystemObjectType -eq "Folder") {
+                        $folders++
+                    }
+                }
+            }
+        }
+
+        [PSCustomObject]@{
+            Owner = $site.Owner
+            URL = $site.Url
+            StorageMB = $site.StorageUsageCurrent
+            FileCount = $files
+            FolderCount = $folders
+            TotalItems = $items
+        }
+    }
+    catch {
+        Write-Warning "OneDrive scan failed: $($site.Url)"
+    }
+}
+
+Export-Data @($OneDriveUsage) "OneDrive-Storage-FileCounts"
+
+# ==========================================================
+# 6. ONEDRIVE SHARING PERMISSIONS
+# ==========================================================
+
+$OneDriveSharing = foreach ($site in $OneDriveSites) {
+
+    try {
+        $connection = Connect-PnPOnline -Url $site.Url `
+            -Interactive -ClientId $PnPClientId -ReturnConnection
+
+        $lists = Get-PnPList -Connection $connection
+
+        foreach ($list in $lists) {
+
+            if ($list.BaseTemplate -eq 101) {
+
+                $listItems = Get-PnPListItem -List $list `
+                    -PageSize 2000 -Connection $connection
+
+                foreach ($item in $listItems) {
+
+                    try {
+                        Get-PnPProperty -ClientObject $item `
+                            -Property HasUniqueRoleAssignments `
+                            -Connection $connection | Out-Null
+
+                        if ($item.HasUniqueRoleAssignments) {
+
+                            Get-PnPProperty -ClientObject $item `
+                                -Property RoleAssignments `
+                                -Connection $connection | Out-Null
+
+                            foreach ($role in $item.RoleAssignments) {
+
+                                Get-PnPProperty -ClientObject $role `
+                                    -Property Member,RoleDefinitionBindings `
+                                    -Connection $connection | Out-Null
+
+                                [PSCustomObject]@{
+                                    OneDriveURL = $site.Url
+                                    Library = $list.Title
+                                    Item = $item["FileLeafRef"]
+                                    Principal = $role.Member.Title
+                                    Login = $role.Member.LoginName
+                                    Permissions = (
+                                        $role.RoleDefinitionBindings |
+                                        ForEach-Object { $_.Name }
+                                    ) -join "; "
+                                }
+                            }
+                        }
+                    }
+                    catch {
+                        Write-Warning "Unable to read item permissions"
+                    }
+                }
+            }
+        }
+    }
+    catch {
+        Write-Warning "Sharing scan failed: $($site.Url)"
+    }
+}
+
+Export-Data @($OneDriveSharing) "OneDrive-Sharing-Permissions"
+
+# ==========================================================
+# 7. SHAREPOINT SITE INVENTORY AND STORAGE
+# ==========================================================
+
+$SharePointSites = @(
+    Get-SPOSite -Limit All |
+    Where-Object { $_.Url -notlike "*/personal/*" }
+)
+
+Export-Data ($SharePointSites | Select-Object `
+    Title,Url,Owner,Template,StorageUsageCurrent,
+    StorageQuota,SharingCapability,GroupId,
+    GroupIdDefined,HubSiteId,Status) `
+    "SharePoint-Sites"
+
+# ==========================================================
+# 8. SITE OWNERS AND ADMINISTRATORS
+# ==========================================================
+
+$SiteOwners = foreach ($site in $SharePointSites) {
+
+    try {
+        $users = Get-SPOUser -Site $site.Url -Limit All
+
+        foreach ($user in $users) {
+            if ($user.IsSiteAdmin -or $user.IsSiteOwner) {
+
+                [PSCustomObject]@{
+                    Site = $site.Url
+                    Title = $user.DisplayName
+                    Login = $user.LoginName
+                    IsSiteAdmin = $user.IsSiteAdmin
+                    IsSiteOwner = $user.IsSiteOwner
+                }
+            }
+        }
+    }
+    catch {
+        Write-Warning "Could not retrieve site owners: $($site.Url)"
+    }
+}
+
+Export-Data @($SiteOwners) "Site-Owners-Administrators"
+
+# ==========================================================
+# 9. SHAREPOINT SITE AND LIBRARY PERMISSIONS
+# ==========================================================
+
+$SitePermissions = foreach ($site in $SharePointSites) {
+
+    try {
+        $connection = Connect-PnPOnline -Url $site.Url `
+            -Interactive -ClientId $PnPClientId -ReturnConnection
+
+        $web = Get-PnPWeb -Includes RoleAssignments `
+            -Connection $connection
+
+        foreach ($role in $web.RoleAssignments) {
+
+            Get-PnPProperty -ClientObject $role `
+                -Property Member,RoleDefinitionBindings `
+                -Connection $connection | Out-Null
+
+            [PSCustomObject]@{
+                Site = $site.Url
+                Object = "Site"
+                Principal = $role.Member.Title
+                Login = $role.Member.LoginName
+                Permissions = (
+                    $role.RoleDefinitionBindings |
+                    ForEach-Object { $_.Name }
+                ) -join "; "
+            }
+        }
+
+        $lists = Get-PnPList -Includes RoleAssignments `
+            -Connection $connection
+
+        foreach ($list in $lists) {
+
+            Get-PnPProperty -ClientObject $list `
+                -Property HasUniqueRoleAssignments,RoleAssignments `
+                -Connection $connection | Out-Null
+
+            if ($list.HasUniqueRoleAssignments) {
+
+                foreach ($role in $list.RoleAssignments) {
+
+                    Get-PnPProperty -ClientObject $role `
+                        -Property Member,RoleDefinitionBindings `
+                        -Connection $connection | Out-Null
+
+                    [PSCustomObject]@{
+                        Site = $site.Url
+                        Object = $list.Title
+                        Principal = $role.Member.Title
+                        Login = $role.Member.LoginName
+                        Permissions = (
+                            $role.RoleDefinitionBindings |
+                            ForEach-Object { $_.Name }
+                        ) -join "; "
+                    }
+                }
+            }
+        }
+    }
+    catch {
+        Write-Warning "Permission scan failed: $($site.Url)"
+    }
+}
+
+Export-Data @($SitePermissions) "Site-Library-Permissions"
+
+# ==========================================================
+# 10. EXTERNAL SHARING SETTINGS
+# ==========================================================
+
+Export-Data ($SharePointSites | Select-Object `
+    Url,SharingCapability,DefaultSharingLinkType,
+    DefaultLinkPermission,SharingDomainRestrictionMode,
+    SharingAllowedDomainList,SharingBlockedDomainList) `
+    "External-Sharing-Settings"
+
+# Tenant-level sharing configuration
+$TenantSettings = Get-PnPTenant
+
+Export-Data @([PSCustomObject]@{
+    StorageQuota = $TenantSettings.StorageQuota
+    StorageQuotaAllocated = $TenantSettings.StorageQuotaAllocated
+    SharingCapability = $TenantSettings.SharingCapability
+}) "Tenant-Sharing-Storage-Settings"
+
+# ==========================================================
+# 11. TEAMS-CONNECTED SHAREPOINT SITES
+# ==========================================================
+
+$TeamsSites = $SharePointSites | Where-Object {
+    $_.GroupIdDefined -eq $true -and
+    $_.GroupId -ne [Guid]::Empty
+}
+
+Export-Data ($TeamsSites | Select-Object `
+    Title,Url,GroupId,Owner,StorageUsageCurrent) `
+    "Teams-Connected-Sites"
+
+# ==========================================================
+# 12. HUB SITES AND ASSOCIATED SITES
+# ==========================================================
+
+$HubSites = @(Get-PnPHubSite)
+
+Export-Data $HubSites "Hub-Sites"
+
+$HubAssociations = foreach ($hub in $HubSites) {
+
+    try {
+        Get-PnPHubSiteChild -Identity $hub.SiteUrl |
+        Select-Object @{
+            Name = "HubSite"
+            Expression = {$hub.SiteUrl}
+        },Url,Title
+    }
+    catch {
+        Write-Warning "Hub association scan failed: $($hub.SiteUrl)"
+    }
+}
+
+Export-Data @($HubAssociations) "Hub-Associated-Sites"
+
+# ==========================================================
+# 13. INTUNE KNOWN FOLDER MOVE POLICY DEFINITIONS
+# ==========================================================
+
+$KFMPolicies = @()
+
+try {
+    $KFMPolicies += Invoke-MgGraphRequest `
+        -Method GET `
+        -Uri "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies?`$top=100"
+    
+    # Follow pagination
+    $uri = $KFMPolicies.'@odata.nextLink'
+
+    while ($uri) {
+        $page = Invoke-MgGraphRequest -Method GET -Uri $uri
+        $KFMPolicies += $page
+        $uri = $page.'@odata.nextLink'
+    }
+
+    $KFMResults = foreach ($policy in $KFMPolicies.value) {
+
+        $json = $policy | ConvertTo-Json -Depth 30
+
+        if ($json -match "OneDrive|Known Folder|KFM") {
+            [PSCustomObject]@{
+                PolicyName = $policy.name
+                Platform = $policy.platforms
+                Technologies = $policy.technologies
+                PolicyId = $policy.id
+                Configuration = $json
+            }
+        }
+    }
+
+    Export-Data @($KFMResults) "Known-Folder-Move-Policies"
+}
+catch {
+    Write-Warning "Could not retrieve Intune KFM policies: $_"
+}
+
+# ==========================================================
+# 14. COMPLETION
+# ==========================================================
+
+Write-Host ""
+Write-Host "==========================================" -ForegroundColor Green
+Write-Host "ONEDRIVE AND SHAREPOINT INVENTORY DONE" -ForegroundColor Green
+Write-Host "Tenant: $TenantLabel"
+Write-Host "Output: $OutputPath"
+Write-Host "==========================================" -ForegroundColor Green
+
+Get-ChildItem $OutputPath -Filter "*.csv" |
+Select-Object Name,Length |
+Format-Table -AutoSize
