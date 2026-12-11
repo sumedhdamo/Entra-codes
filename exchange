@@ -1,0 +1,292 @@
+
+# ==========================================================
+# EXCHANGE ONLINE - TENANT MIGRATION INVENTORY
+# Source: 208 Holdings
+# Target: UBC
+# ExchangeOnlineManagement 3.11.1
+# ==========================================================
+
+# CHANGE THIS BEFORE RUNNING
+$TenantLabel = "Source"
+
+$OutputPath = "C:\ExchangeInventory\$TenantLabel"
+
+New-Item -Path $OutputPath -ItemType Directory -Force | Out-Null
+
+Write-Host "Starting Exchange Online inventory for $TenantLabel..." -ForegroundColor Cyan
+
+# Verify connection
+$connection = Get-ConnectionInformation
+if (-not $connection) {
+    throw "No active Exchange Online connection. Connect first."
+}
+
+# Export helper
+function Export-Inventory {
+    param(
+        [object[]]$Data,
+        [string]$FileName
+    )
+
+    if ($null -ne $Data -and $Data.Count -gt 0) {
+        $Data | Export-Csv -Path "$OutputPath\$FileName.csv" `
+            -NoTypeInformation -Encoding UTF8
+    }
+    else {
+        Write-Host "No records found for $FileName" -ForegroundColor DarkYellow
+    }
+}
+
+# ----------------------------------------------------------
+# 1. ALL MAILBOXES
+# ----------------------------------------------------------
+
+$mailboxes = @(Get-Mailbox -ResultSize Unlimited)
+
+Export-Inventory ($mailboxes | Select-Object `
+    DisplayName,
+    UserPrincipalName,
+    PrimarySmtpAddress,
+    Alias,
+    RecipientTypeDetails,
+    ArchiveStatus,
+    ArchiveGuid,
+    RetentionPolicy,
+    LitigationHoldEnabled,
+    ForwardingAddress,
+    ForwardingSmtpAddress,
+    DeliverToMailboxAndForward,
+    GrantSendOnBehalfTo
+) "All-Mailboxes"
+
+# User mailboxes
+Export-Inventory @($mailboxes | Where-Object {
+    $_.RecipientTypeDetails -eq "UserMailbox"
+}) "User-Mailboxes"
+
+# Shared mailboxes
+Export-Inventory @($mailboxes | Where-Object {
+    $_.RecipientTypeDetails -eq "SharedMailbox"
+}) "Shared-Mailboxes"
+
+# Archive-enabled mailboxes
+$archiveMailboxes = @($mailboxes | Where-Object {
+    $_.ArchiveStatus -eq "Active"
+})
+
+Export-Inventory $archiveMailboxes "Archive-Mailboxes"
+
+# ----------------------------------------------------------
+# 2. PRIMARY MAILBOX SIZES AND ITEM COUNTS
+# ----------------------------------------------------------
+
+$mailboxStats = foreach ($mb in $mailboxes) {
+
+    try {
+        $stats = Get-MailboxStatistics -Identity $mb.Identity -ErrorAction Stop
+
+        [PSCustomObject]@{
+            DisplayName = $mb.DisplayName
+            PrimarySmtpAddress = $mb.PrimarySmtpAddress
+            MailboxType = $mb.RecipientTypeDetails
+            TotalItemSize = $stats.TotalItemSize.ToString()
+            ItemCount = $stats.ItemCount
+            LastLogonTime = $stats.LastLogonTime
+        }
+    }
+    catch {
+        Write-Warning "Could not retrieve statistics for $($mb.DisplayName)"
+    }
+}
+
+Export-Inventory @($mailboxStats) "Mailbox-Statistics"
+
+# ----------------------------------------------------------
+# 3. ARCHIVE MAILBOX SIZES AND ITEM COUNTS
+# ----------------------------------------------------------
+
+$archiveStats = foreach ($mb in $archiveMailboxes) {
+
+    try {
+        $stats = Get-MailboxStatistics -Identity $mb.Identity `
+            -Archive -ErrorAction Stop
+
+        [PSCustomObject]@{
+            DisplayName = $mb.DisplayName
+            PrimarySmtpAddress = $mb.PrimarySmtpAddress
+            ArchiveSize = $stats.TotalItemSize.ToString()
+            ItemCount = $stats.ItemCount
+        }
+    }
+    catch {
+        Write-Warning "Could not retrieve archive statistics for $($mb.DisplayName)"
+    }
+}
+
+Export-Inventory @($archiveStats) "Archive-Statistics"
+
+# ----------------------------------------------------------
+# 4. DISTRIBUTION GROUPS AND MEMBERS
+# ----------------------------------------------------------
+
+$groups = @(Get-DistributionGroup -ResultSize Unlimited)
+
+Export-Inventory $groups "Distribution-Groups"
+
+$groupMembers = foreach ($group in $groups) {
+
+    Get-DistributionGroupMember -Identity $group.Identity `
+        -ResultSize Unlimited -ErrorAction SilentlyContinue |
+        Select-Object @{
+            Name = "GroupName"
+            Expression = {$group.DisplayName}
+        },
+        DisplayName,
+        PrimarySmtpAddress,
+        RecipientType
+}
+
+Export-Inventory @($groupMembers) "Distribution-Group-Members"
+
+# ----------------------------------------------------------
+# 5. MAIL CONTACTS
+# ----------------------------------------------------------
+
+$contacts = @(Get-MailContact -ResultSize Unlimited)
+
+Export-Inventory $contacts "Mail-Contacts"
+
+# ----------------------------------------------------------
+# 6. MAIL FLOW RULES
+# ----------------------------------------------------------
+
+$rules = @(Get-TransportRule)
+
+Export-Inventory $rules "Mail-Flow-Rules"
+
+# ----------------------------------------------------------
+# 7. ACCEPTED DOMAINS
+# ----------------------------------------------------------
+
+$domains = @(Get-AcceptedDomain)
+
+Export-Inventory $domains "Accepted-Domains"
+
+# ----------------------------------------------------------
+# 8. INBOUND AND OUTBOUND CONNECTORS
+# ----------------------------------------------------------
+
+$inbound = @(Get-InboundConnector)
+
+Export-Inventory $inbound "Inbound-Connectors"
+
+$outbound = @(Get-OutboundConnector)
+
+Export-Inventory $outbound "Outbound-Connectors"
+
+# ----------------------------------------------------------
+# 9. EMAIL FORWARDING CONFIGURATION
+# ----------------------------------------------------------
+
+$forwarding = $mailboxes | Where-Object {
+    $_.ForwardingAddress -or
+    $_.ForwardingSmtpAddress -or
+    $_.DeliverToMailboxAndForward
+} | Select-Object `
+    DisplayName,
+    PrimarySmtpAddress,
+    ForwardingAddress,
+    ForwardingSmtpAddress,
+    DeliverToMailboxAndForward
+
+Export-Inventory @($forwarding) "Email-Forwarding"
+
+# ----------------------------------------------------------
+# 10. FULL ACCESS PERMISSIONS
+# ----------------------------------------------------------
+
+$fullAccess = foreach ($mb in $mailboxes) {
+
+    Get-MailboxPermission -Identity $mb.Identity `
+        -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.User.ToString() -ne "NT AUTHORITY\SELF" -and
+            -not $_.IsInherited
+        } |
+        Select-Object @{
+            Name = "Mailbox"
+            Expression = {$mb.PrimarySmtpAddress}
+        },
+        User,
+        AccessRights,
+        IsInherited,
+        Deny
+}
+
+Export-Inventory @($fullAccess) "Full-Access-Permissions"
+
+# ----------------------------------------------------------
+# 11. SEND AS PERMISSIONS
+# ----------------------------------------------------------
+
+$sendAs = foreach ($mb in $mailboxes) {
+
+    Get-RecipientPermission -Identity $mb.Identity `
+        -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.Trustee.ToString() -ne "NT AUTHORITY\SELF"
+        } |
+        Select-Object @{
+            Name = "Mailbox"
+            Expression = {$mb.PrimarySmtpAddress}
+        },
+        Trustee,
+        AccessRights,
+        IsInherited
+}
+
+Export-Inventory @($sendAs) "Send-As-Permissions"
+
+# ----------------------------------------------------------
+# 12. SEND ON BEHALF PERMISSIONS
+# ----------------------------------------------------------
+
+$sendOnBehalf = foreach ($mb in $mailboxes) {
+
+    foreach ($delegate in $mb.GrantSendOnBehalfTo) {
+
+        [PSCustomObject]@{
+            Mailbox = $mb.PrimarySmtpAddress
+            Delegate = $delegate.ToString()
+        }
+    }
+}
+
+Export-Inventory @($sendOnBehalf) "Send-On-Behalf-Permissions"
+
+# ----------------------------------------------------------
+# 13. RETENTION POLICIES AND TAGS
+# ----------------------------------------------------------
+
+$retentionPolicies = @(Get-RetentionPolicy)
+
+Export-Inventory $retentionPolicies "Retention-Policies"
+
+$retentionTags = @(Get-RetentionPolicyTag)
+
+Export-Inventory $retentionTags "Retention-Policy-Tags"
+
+# ----------------------------------------------------------
+# COMPLETION
+# ----------------------------------------------------------
+
+Write-Host ""
+Write-Host "==========================================" -ForegroundColor Green
+Write-Host "EXCHANGE INVENTORY COMPLETED" -ForegroundColor Green
+Write-Host "Tenant: $TenantLabel"
+Write-Host "Output: $OutputPath"
+Write-Host "==========================================" -ForegroundColor Green
+
+Get-ChildItem -Path $OutputPath -Filter "*.csv" |
+Select-Object Name, Length, LastWriteTime |
+Format-Table -AutoSize
