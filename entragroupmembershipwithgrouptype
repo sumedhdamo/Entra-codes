@@ -1,0 +1,42 @@
+Connect-MgGraph -Scopes "Group.Read.All","User.Read.All","Directory.Read.All"
+
+$Groups = Get-MgGroup -All -Property `
+    "Id","DisplayName","Description","Mail","MailEnabled",
+    "SecurityEnabled","GroupTypes","MembershipRule","MembershipRuleProcessingState"
+
+$Results = foreach ($Group in $Groups) {
+
+    $Members = Get-MgGroupMember -GroupId $Group.Id -All
+
+    if ($Members.Count -eq 0) {
+        [PSCustomObject]@{
+            GroupName    = $Group.DisplayName
+            GroupId      = $Group.Id
+            GroupType    = ($Group.GroupTypes -join ";")
+            Mail         = $Group.Mail
+            MailEnabled  = $Group.MailEnabled
+            SecurityEnabled = $Group.SecurityEnabled
+            MembershipRule = $Group.MembershipRule
+            MemberName   = $null
+            MemberId     = $null
+            MemberType   = $null
+        }
+    }
+
+    foreach ($Member in $Members) {
+        [PSCustomObject]@{
+            GroupName    = $Group.DisplayName
+            GroupId      = $Group.Id
+            GroupType    = ($Group.GroupTypes -join ";")
+            Mail         = $Group.Mail
+            MailEnabled  = $Group.MailEnabled
+            SecurityEnabled = $Group.SecurityEnabled
+            MembershipRule = $Group.MembershipRule
+            MemberName   = $Member.AdditionalProperties.displayName
+            MemberId     = $Member.Id
+            MemberType   = $Member.AdditionalProperties.'@odata.type'
+        }
+    }
+}
+
+$Results | Export-Csv ".\Group-Membership-Inventory.csv" -NoTypeInformation
